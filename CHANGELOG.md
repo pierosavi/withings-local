@@ -4,6 +4,9 @@ Notable changes to the Withings Local integration. Versions follow [semantic ver
 
 ## [Unreleased]
 
+### Changed
+- Home Assistant now discovers Body Cardio (WBS04) scales by name, so debug logging shows the `Unsupported Withings device` line needed to add support ([#7](https://github.com/pierosavi/withings-local/issues/7)). Body Cardio isn't supported yet; setup still stops with "not supported".
+
 ## [0.5.0] - 2026-11-06
 
 ### Added
