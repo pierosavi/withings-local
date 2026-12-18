@@ -32,7 +32,8 @@ WBS06_RFCOMM_UUIDS = (
     "00009990-0000-1000-8000-00805f9b34fb",
 )
 
-type ConnectionHandler = Callable[[socket.socket], Awaitable[None]]
+# Called with the accepted socket and the BlueZ device path it came from.
+type ConnectionHandler = Callable[[socket.socket, str], Awaitable[None]]
 
 
 class Wbs06Profile(ServiceInterface):
@@ -151,8 +152,9 @@ class Wbs06RfcommServer:
                                 # transport. Channel 0 means allocate a free
                                 # RFCOMM server channel and publish it in SDP.
                                 "Channel": Variant("q", 0),
-                                # WPP authentication verifies the scale before
-                                # accepting measurements.
+                                # Unbonded connections must still reach WPP, which
+                                # verifies the scale; challenge-free sessions are
+                                # checked against the bond per connection instead.
                                 "RequireAuthentication": Variant("b", False),
                                 "RequireAuthorization": Variant("b", False),
                             },
@@ -236,11 +238,15 @@ class Wbs06RfcommServer:
                 sock.close()
             raise
         self._sockets[address] = sock
-        self._tasks[address] = asyncio.create_task(self._serve(address, sock, self._handlers[address]))
+        self._tasks[address] = asyncio.create_task(
+            self._serve(address, sock, device_path, self._handlers[address])
+        )
 
-    async def _serve(self, address: str, sock: socket.socket, handler: ConnectionHandler) -> None:
+    async def _serve(
+        self, address: str, sock: socket.socket, device_path: str, handler: ConnectionHandler
+    ) -> None:
         try:
-            await handler(sock)
+            await handler(sock, device_path)
         except asyncio.CancelledError:
             raise
         except Exception:
