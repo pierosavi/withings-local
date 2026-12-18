@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections.abc import Callable
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 import logging
 import socket
 import time
 
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from .withings_wpp.advertisement import FD77, Fd77, WithingsUuid
-from .withings_wpp.client import RfcommWppSession, SyncResult, WppSession, read_measurements
+from .withings_wpp.client import (
+    CONNECT_REASON_WEIGH_IN,
+    RfcommWppSession,
+    SyncResult,
+    WppSession,
+    read_measurements,
+)
 from .withings_wpp.devices import BODY_SMART, PROFILES
 from .withings_wpp.measures import MeasureGroup, merge_by_time
 
@@ -37,6 +43,7 @@ from .const import (
     POLL_COOLDOWN_SECONDS,
     SESSION_TIMEOUT_SECONDS,
 )
+from .classic_link import bonded_link_verified
 from .rfcomm import Wbs06RfcommServer
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,6 +88,48 @@ def latest_per_user(groups: list[MeasureGroup]) -> dict[int, WeighIn]:
             values.setdefault("fat_ratio", round(fat / weight * 100, 2))
         latest[g.user_id] = WeighIn(g.time, values)
     return latest
+
+
+# A scale whose clock was never set (WBS06 with Wi-Fi off, after a battery change, until an app
+# sets it) stamps records with seconds since power-on. Nothing real predates this.
+CLOCK_SET_AFTER = datetime(2020, 1, 1, tzinfo=UTC)
+# Re-anchoring an unset clock moves old records by the sync's few seconds of jitter: within this
+# window, an unchanged weigh-in keeps the time it was first given.
+REANCHOR_TOLERANCE = timedelta(minutes=10)
+
+
+def anchor_unset_clock(
+    groups: list[MeasureGroup], now: datetime
+) -> tuple[list[MeasureGroup], datetime] | None:
+    """Re-time records from a scale with an unset clock, or return None if its clock is set.
+
+    Returns the re-timed records (in the order given) and the start of the scale's current
+    power-on period: records at or after it were taken since the scale's last reset.
+
+    `groups` must be in store order (as received). The store survives battery changes, but the
+    clock restarts at zero, so a time that goes backwards marks a reset. The scale connects right
+    after a weigh-in, so the current period's newest record was taken about `now`; within a
+    period records keep their spacing on the scale's clock, and each earlier period is placed
+    just before the next one (its real distance in time is unknown).
+    """
+    if not groups or max(g.time for g in groups) >= CLOCK_SET_AFTER:
+        return None
+    periods: list[list[int]] = []
+    for i, g in enumerate(groups):
+        if not periods or g.time < groups[periods[-1][-1]].time:
+            periods.append([])
+        periods[-1].append(i)
+    anchored: list[MeasureGroup | None] = [None] * len(groups)
+    end = now
+    current_since: datetime | None = None
+    for period in reversed(periods):
+        offset = end - max(groups[i].time for i in period)
+        for i in period:
+            anchored[i] = replace(groups[i], time=groups[i].time + offset)
+        start = min(anchored[i].time for i in period)
+        current_since = current_since or start
+        end = start - timedelta(seconds=1)
+    return anchored, current_since
 
 
 WITHINGS_COMPANY_ID = 0x03FF
@@ -197,14 +246,22 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
                 finally:
                     data.pop(_CLASSIC_SERVER_KEY, None)
 
-    async def _handle_classic_connection(self, sock: socket.socket) -> None:
+    async def _handle_classic_connection(self, sock: socket.socket, device_path: str) -> None:
         """Authenticate before processing a scale-initiated RFCOMM session.
 
-        Initial Classic support deliberately skips SYNC_OK so it cannot
-        change the state of measurements before the transport is validated
-        against this model.
+        The scale proves itself either through the WPP challenge or, when its
+        firmware skips the challenge (stock v1181), through a bonded,
+        authenticated and encrypted Classic link checked on this very socket.
+
+        Classic support deliberately skips SYNC_OK so it cannot change the
+        state of measurements before the transport is validated against this
+        model.
         """
         session = RfcommWppSession(sock, sync_ok=False)
+
+        async def trusted_link() -> bool:
+            return await bonded_link_verified(sock, device_path)
+
         try:
             try:
                 async with asyncio.timeout(SESSION_TIMEOUT_SECONDS):
@@ -212,6 +269,7 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
                         None, self._kl, session,
                         app_version=WBS06_RFCOMM_APP_VERSION,
                         authentication_timeout=WBS06_RFCOMM_AUTH_TIMEOUT,
+                        trusted_link=trusted_link,
                     )
             except TimeoutError:
                 _LOGGER.warning(
@@ -219,9 +277,16 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
                     self.title, session.tx_bytes, session.rx_bytes, session.rx_chunks,
                 )
                 return
-            if not result.authenticated or not result.scale_verified:
-                _LOGGER.warning("%s: rejected unauthenticated RFCOMM measurements", self.title)
+            if not result.trusted:
+                if result.connect_reason is not None and result.connect_reason != CONNECT_REASON_WEIGH_IN:
+                    _LOGGER.debug(
+                        "%s: RFCOMM session was not a weigh-in (reason %s)", self.title, result.connect_reason
+                    )
+                else:
+                    _LOGGER.warning("%s: rejected unauthenticated RFCOMM measurements", self.title)
                 return
+            if result.link_verified:
+                _LOGGER.debug("%s: scale verified by its Classic bond (no WPP challenge)", self.title)
             # ActiveBluetoothDataUpdateCoordinator is not a general
             # DataUpdateCoordinator: publish through its listener interface.
             self.data = self._merge_result(result)
@@ -358,29 +423,59 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
 
     def _merge_result(self, result: SyncResult) -> ScaleData:
         """Apply verified WPP readings identically for BLE and incoming Classic."""
-        if not result.authenticated:
+        if result.link_verified:
+            pass  # the transport authenticated the scale (see _handle_classic_connection)
+        elif not result.authenticated:
             _LOGGER.debug("%s: session without authentication (button press?), nothing to read", self.title)
             return self.data
-        if not result.scale_verified:
+        elif not result.scale_verified:
             # A device that fails our challenge doesn't know kl: don't record what it sends
             # (anyone in range can copy the advertisement). A real scale always passes.
             _LOGGER.warning("%s: the device did not prove it knows the key; ignoring its readings", self.title)
             return self.data
 
+        now = dt_util.utcnow()
+        groups = result.groups
+        anchored = anchor_unset_clock(groups, now)
         users = dict(self.data.users)
-        for user_id, weigh_in in latest_per_user(result.groups).items():
-            if user_id not in users or weigh_in.measured_at >= users[user_id].measured_at:
+        if anchored is None:
+            for user_id, weigh_in in latest_per_user(groups).items():
+                if user_id not in users or weigh_in.measured_at >= users[user_id].measured_at:
+                    users[user_id] = weigh_in
+        else:
+            # The scale's times can't be compared with earlier syncs (its clock restarts at zero
+            # on power-up), but it returns its whole store every time: trust this sync's latest.
+            _LOGGER.debug("%s: scale clock not set; weigh-in times estimated from the sync time", self.title)
+            groups, current_since = anchored
+            for user_id, weigh_in in latest_per_user(groups).items():
+                previous = users.get(user_id)
+                if (
+                    previous is not None
+                    and previous.values == weigh_in.values
+                    and (
+                        weigh_in.measured_at < current_since  # from before the scale's last reset
+                        or abs(previous.measured_at - weigh_in.measured_at) <= REANCHOR_TOLERANCE
+                    )
+                ):
+                    continue  # same weigh-in as before; keep the time estimated when it was new
                 users[user_id] = weigh_in
         data = ScaleData(
             users=users,
             firmware=result.firmware or self.data.firmware,
             battery=result.battery if result.battery is not None else self.data.battery,
-            last_sync=dt_util.utcnow(),
+            last_sync=now,
         )
         self._register_users(sorted(users, key=lambda u: users[u].measured_at))
-        for g in merge_by_time(result.groups):
+        if anchored is not None:
+            # Store order and raw scale-clock seconds, to check the reset detection on hardware.
+            _LOGGER.debug(
+                "%s: unset-clock store order (scale seconds): %s",
+                self.title, [int(g.time.timestamp()) for g in result.groups],
+            )
+        merged = merge_by_time(groups)
+        for g in merged:
             _LOGGER.debug("%s: stored weigh-in %s, user %s, %d values", self.title, g.time, g.user_id, len(g.measures))
         _LOGGER.info(
-            "%s: sync done: %d weigh-in(s) stored on the scale, %d user(s)", self.title, len(result.groups), len(users)
+            "%s: sync done: %d weigh-in(s) stored on the scale, %d user(s)", self.title, len(merged), len(users)
         )
         return data

@@ -71,7 +71,7 @@ class FakeBus:
 async def test_registers_only_two_verified_services_and_unloads_cleanly():
     bus = FakeBus()
     server = Wbs06RfcommServer()
-    server.add(ADDRESS, lambda sock: asyncio.sleep(0))
+    server.add(ADDRESS, lambda sock, path: asyncio.sleep(0))
     with patch("custom_components.withings_local.rfcomm.MessageBus", return_value=bus) as factory:
         await server.start()
     factory.assert_called_once()
@@ -96,7 +96,7 @@ async def test_registers_only_two_verified_services_and_unloads_cleanly():
 async def test_registration_failure_rolls_back_the_first_profile():
     bus = FakeBus(fail_on_registration=2)
     server = Wbs06RfcommServer()
-    server.add(ADDRESS, lambda sock: asyncio.sleep(0))
+    server.add(ADDRESS, lambda sock, path: asyncio.sleep(0))
     with patch("custom_components.withings_local.rfcomm.MessageBus", return_value=bus):
         with pytest.raises(RuntimeError, match="registering WBS06"):
             await server.start()
@@ -107,7 +107,7 @@ async def test_registration_failure_rolls_back_the_first_profile():
 
 async def test_foreign_device_rejected_and_received_fd_closed():
     server = Wbs06RfcommServer()
-    server.add(ADDRESS, lambda sock: asyncio.sleep(0))
+    server.add(ADDRESS, lambda sock, path: asyncio.sleep(0))
     local, peer = socket.socketpair()
     fd = os.dup(local.fileno())
     try:
@@ -124,7 +124,8 @@ async def test_foreign_device_rejected_and_received_fd_closed():
 async def test_exact_scale_accepted_over_registered_profile():
     received = asyncio.Event()
 
-    async def handle(sock: socket.socket) -> None:
+    async def handle(sock: socket.socket, device_path: str) -> None:
+        assert device_path == DEVICE
         data = await asyncio.get_running_loop().sock_recv(sock, 16)
         assert data == b"test"
         received.set()
@@ -151,7 +152,7 @@ async def test_exact_scale_accepted_over_registered_profile():
 async def test_only_one_incoming_connection_allowed_at_once():
     entered = asyncio.Event()
 
-    async def handle(sock: socket.socket) -> None:
+    async def handle(sock: socket.socket, device_path: str) -> None:
         entered.set()
         await asyncio.Event().wait()
 
@@ -184,8 +185,8 @@ async def test_two_scales_use_one_pair_of_profiles_and_independent_sessions():
 
     bus = FakeBus()
     server = Wbs06RfcommServer()
-    server.add(addresses[0], lambda sock: handle(0, sock))
-    server.add(addresses[1], lambda sock: handle(1, sock))
+    server.add(addresses[0], lambda sock, path: handle(0, sock))
+    server.add(addresses[1], lambda sock, path: handle(1, sock))
     sockets = [socket.socketpair(), socket.socketpair()]
     try:
         with patch("custom_components.withings_local.rfcomm.MessageBus", return_value=bus):
@@ -213,7 +214,7 @@ async def test_two_scales_use_one_pair_of_profiles_and_independent_sessions():
 async def test_bluez_owner_return_restores_missing_profiles_without_duplicate_exports():
     bus = FakeBus()
     server = Wbs06RfcommServer()
-    server.add(ADDRESS, lambda sock: asyncio.sleep(0))
+    server.add(ADDRESS, lambda sock, path: asyncio.sleep(0))
     with patch("custom_components.withings_local.rfcomm.MessageBus", return_value=bus):
         await server.start()
         initial_exports = list(bus.exports)
@@ -230,7 +231,7 @@ async def test_bluez_owner_return_restores_missing_profiles_without_duplicate_ex
 async def test_profile_release_restores_single_profile():
     bus = FakeBus()
     server = Wbs06RfcommServer()
-    server.add(ADDRESS, lambda sock: asyncio.sleep(0))
+    server.add(ADDRESS, lambda sock, path: asyncio.sleep(0))
     with patch("custom_components.withings_local.rfcomm.MessageBus", return_value=bus):
         await server.start()
         first = bus.exports[0][1]
@@ -244,7 +245,7 @@ async def test_profile_release_restores_single_profile():
 async def test_bluez_restart_retries_when_registration_temporarily_fails():
     bus = FakeBus()
     server = Wbs06RfcommServer()
-    server.add(ADDRESS, lambda sock: asyncio.sleep(0))
+    server.add(ADDRESS, lambda sock, path: asyncio.sleep(0))
     try:
         with patch("custom_components.withings_local.rfcomm.MessageBus", return_value=bus):
             await server.start()
@@ -264,7 +265,7 @@ async def test_bluez_restart_retries_when_registration_temporarily_fails():
 async def test_unload_prevents_profile_recovery():
     bus = FakeBus()
     server = Wbs06RfcommServer()
-    server.add(ADDRESS, lambda sock: asyncio.sleep(0))
+    server.add(ADDRESS, lambda sock, path: asyncio.sleep(0))
     with patch("custom_components.withings_local.rfcomm.MessageBus", return_value=bus):
         await server.start()
     profile = bus.exports[0][1]

@@ -10,6 +10,7 @@ import asyncio
 import logging
 import socket
 import struct
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from bleak import BleakClient
@@ -19,7 +20,7 @@ from . import auth
 from .codec import DEVICE_REQUEST, Message, Reassembler, Tlv, WppError
 from .devices import BODY_SMART, DeviceProfile
 from .fragfsm import FragFsmReassembler, frame as fragfsm_frame
-from .measures import MeasureGroup, merge_by_time, parse_groups
+from .measures import MeasureGroup, parse_groups
 from .messages import (
     APP_VERSION,
     Cmd,
@@ -343,8 +344,15 @@ class SyncResult:
     scale_verified: bool
     connect_reason: int | None
     firmware: int | None
-    groups: list[MeasureGroup]
+    groups: list[MeasureGroup]  # in store order, unmerged
     battery: int | None = None
+    # No WPP challenge, but the transport proved the peer holds the Classic bond (WBS06 stock
+    # firmware). The caller decided that is enough; readings are then trusted like verified ones.
+    link_verified: bool = False
+
+    @property
+    def trusted(self) -> bool:
+        return self.link_verified or (self.authenticated and self.scale_verified)
 
 
 async def read_measurements(
@@ -354,10 +362,16 @@ async def read_measurements(
     *,
     app_version: int = APP_VERSION,
     authentication_timeout: float = 5.0,
+    trusted_link: Callable[[], Awaitable[bool]] | None = None,
 ) -> SyncResult:
     """Run one read-only session on a connected client: authenticate, read, disconnect.
 
     Pass a pre-built `session` to wire its `mark_disconnected` into the client's disconnect callback.
+
+    `trusted_link` is for devices that skip the WPP challenge on a transport that authenticates
+    the peer itself (WBS06 over a bonded Classic link). It is only consulted when the device
+    answers PROBE without a challenge; if it returns True and the device says this connection
+    is a weigh-in, the stored measurements are read (never acknowledged or deleted).
     """
     if session is None:
         if ble is None:
@@ -370,7 +384,9 @@ async def read_measurements(
     )
     firmware = auth_result.reply.soft_version if auth_result.reply else None
     if not auth_result.authenticated:
-        return SyncResult(False, False, None, firmware, [])
+        if trusted_link is None:
+            return SyncResult(False, False, None, firmware, [])
+        return await _read_over_trusted_link(scale, session, firmware, trusted_link)
     if not auth_result.scale_verified:
         # A device that can't prove it knows kl gets no further commands: nothing is read from it
         # and no SYNC_OK is sent to it.
@@ -386,8 +402,7 @@ async def read_measurements(
     except (WppCommandError, TimeoutError, ValueError):
         _LOGGER.debug("connect reason not available", exc_info=True)
         reason = None
-    status = await scale.measure_status()
-    groups = merge_by_time(await scale.measures()) if status.count > 0 else []
+    groups = await _stored_groups(scale)
     if session.sync_ok:
         try:
             await scale.sync_ok()
@@ -395,6 +410,52 @@ async def read_measurements(
             _LOGGER.debug("SYNC_OK not acknowledged", exc_info=True)
     await _say_goodbye(scale)
     return SyncResult(True, True, reason, firmware, groups, battery)
+
+
+# Connection reason the scale reports after someone stepped on it.
+CONNECT_REASON_WEIGH_IN = 2
+
+
+async def _stored_groups(scale: ScaleClient) -> list[MeasureGroup]:
+    """The whole store in the order the scale sent it, unmerged (see `merge_by_time`).
+
+    Store order matters when the scale's clock is unset: its times then restart at zero on
+    every power-up and can't order records across a reset.
+    """
+    status = await scale.measure_status()
+    return await scale.measures() if status.count > 0 else []
+
+
+async def _read_over_trusted_link(
+    scale: ScaleClient, session: WppConversation, firmware: int | None,
+    trusted_link: Callable[[], Awaitable[bool]],
+) -> SyncResult:
+    """Challenge-free session: read only if the link is trusted and this is a weigh-in.
+
+    Never sends SYNC_OK, whatever the session's setting: the effect of acknowledging a
+    challenge-free sync on the scale's store is unknown.
+    """
+    if not await trusted_link():
+        await _say_goodbye(scale)
+        return SyncResult(False, False, None, firmware, [])
+    try:
+        reason = await scale.connect_reason()
+    except (WppCommandError, TimeoutError, ValueError):
+        _LOGGER.debug("connect reason not available", exc_info=True)
+        reason = None
+    if reason != CONNECT_REASON_WEIGH_IN:
+        # A setup or button session on a bonded link: nothing to read.
+        _LOGGER.debug("challenge-free session with connect reason %s, not reading", reason)
+        await _say_goodbye(scale)
+        return SyncResult(False, False, reason, firmware, [])
+    try:
+        battery = await scale.battery()
+    except (WppCommandError, TimeoutError, ValueError):
+        _LOGGER.debug("battery level not available", exc_info=True)
+        battery = None
+    groups = await _stored_groups(scale)
+    await _say_goodbye(scale)
+    return SyncResult(False, False, reason, firmware, groups, battery, link_verified=True)
 
 
 async def _say_goodbye(scale: ScaleClient) -> None:
