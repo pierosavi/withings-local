@@ -150,12 +150,19 @@ uv run tools/ble_scan.py 60   # run from your own terminal, then step on the sca
 
 On macOS, Bluetooth scripts need Bluetooth permission for the terminal app that runs them.
 
+## Alternatives
+
+If this integration doesn't fit your scale or your setup, one of these might:
+
+- [esphome-withings-wpp](https://github.com/NavistAuLabs/esphome-withings-wpp): reads a Body Smart from an ESP32. Use it if you prefer a dedicated ESPHome device, or if you want to keep the scale in Wi-Fi mode.
+- [YourOwnWeigh](https://github.com/TomAnthony/YourOwnWeigh): syncs Withings scales over Wi-Fi to your own server, so Bluetooth is only needed for the initial setup. It covers some models not supported here, such as Body Cardio and Body+. It requires flashing a modified firmware, which you do at your own risk. [yow-ha](https://github.com/MatzeKitt/yow-ha) brings its readings into Home Assistant.
+
 ## Prior art and thanks
 
 This project builds on public work by others. I read these projects to understand the protocol; no code was copied from them.
 
 - [openwithings](https://github.com/totruok/openwithings) (MIT): protocol notes and tools for the Body+ (WBS05). My starting point for the message framing, the probe and challenge exchange, and the account-key flow.
-- [esphome-withings-wpp](https://github.com/NavistAuLabs/esphome-withings-wpp): an ESPHome component that reads a Body Smart on an ESP32. Use it if you prefer a dedicated ESPHome device, or if you want to keep the scale in Wi-Fi mode.
+- [esphome-withings-wpp](https://github.com/NavistAuLabs/esphome-withings-wpp): an ESPHome component that reads a Body Smart on an ESP32.
 - [Gadgetbridge](https://codeberg.org/Freeyourgadget/Gadgetbridge): its Withings Steel HR support documents the same protocol family for watches.
 - [withouthings](https://github.com/DavidVentura/withouthings) and [scanwatch_ble](https://github.com/SureshotM6/scanwatch_ble): the same protocol on Withings ScanWatch watches.
 
