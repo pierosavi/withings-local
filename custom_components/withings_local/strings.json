@@ -76,6 +76,7 @@
     },
     "error": {
       "invalid_auth": "Withings rejected the email or password.",
+      "two_factor": "Your Withings account has two-factor authentication on, which blocks reading the key. Turn it off in your Withings account settings, submit again, then turn it back on.",
       "no_scale": "No matching scale was found on this Withings account, or multiple scales could not be distinguished.",
       "cannot_connect": "Could not reach Withings.",
       "invalid_key": "That doesn't look like a valid key.",

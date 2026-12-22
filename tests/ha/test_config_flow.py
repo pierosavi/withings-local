@@ -42,6 +42,9 @@ async def test_bluetooth_discovery_login(hass: HomeAssistant, mock_bluetooth) ->
     with patch(FETCH, side_effect=account.InvalidCredentials("bad", 100)):
         result = await hass.config_entries.flow.async_configure(result["flow_id"], creds)
     assert result["errors"] == {"base": "invalid_auth"}
+    with patch(FETCH, side_effect=account.TwoFactorRequired("2fa", 239)):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], creds)
+    assert result["errors"] == {"base": "two_factor"}
     with patch(FETCH, side_effect=account.AccountError("none")):
         result = await hass.config_entries.flow.async_configure(result["flow_id"], creds)
     assert result["errors"] == {"base": "no_scale"}

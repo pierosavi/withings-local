@@ -4,6 +4,9 @@ Notable changes to the Withings Local integration. Versions follow [semantic ver
 
 ## [Unreleased]
 
+### Fixed
+- Setup and `tools/fetch_kl.py` now say when two-factor authentication on the Withings account blocks fetching the key, and what to do about it. Before, setup said that no matching scale was found ([#4](https://github.com/pierosavi/withings-local/issues/4), thanks @Ehill05 and @NanoSector).
+
 ## [0.5.1] - 2026-12-02
 
 ### Changed

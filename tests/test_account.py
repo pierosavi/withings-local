@@ -16,6 +16,19 @@ def test_parse_login():
         account.parse_login({"status": 0, "body": {}})
 
 
+@pytest.mark.parametrize("parse", [
+    account.parse_login,
+    lambda resp: account.parse_account_id(resp, "user@example.com"),
+    account.parse_scales,
+    account.parse_users,
+])
+def test_two_factor_accounts_get_their_own_error(parse):
+    # The response reported in issue #4.
+    resp = {"status": 239, "body": {}, "error": "Unverified session: require secure session"}
+    with pytest.raises(account.TwoFactorRequired, match="status 239"):
+        parse(resp)
+
+
 def test_account_lookup_supplies_account_id_to_associations():
     params = account.account_params("synthetic-session")
     assert params["action"] == "get"
@@ -48,8 +61,9 @@ def test_parse_account_id_rejects_ambiguous_or_failed_account_lookup():
             {"status": 0, "body": {"account": [{"id": 1, "email": "somebody@example.com"}]}},
             "user@example.com",
         )
-    with pytest.raises(account.AccountError, match="status 239"):
-        account.parse_account_id({"status": 239, "body": {}}, "user@example.com")
+    with pytest.raises(account.AccountError, match="status 100") as err:
+        account.parse_account_id({"status": 100, "body": {}}, "user@example.com")
+    assert not isinstance(err.value, account.TwoFactorRequired)
     with pytest.raises(account.AccountError, match="uniquely identify"):
         account.parse_account_id(
             {"status": 0, "body": {"account": [

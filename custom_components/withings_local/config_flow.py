@@ -211,6 +211,8 @@ class WithingsLocalConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
             except account.InvalidCredentials:
                 errors["base"] = "invalid_auth"
+            except account.TwoFactorRequired:
+                errors["base"] = "two_factor"
             except account.AccountError:
                 errors["base"] = "no_scale"
             except (aiohttp.ClientError, TimeoutError):

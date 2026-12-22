@@ -14,6 +14,7 @@ this script does the same:
 3. Log out.
 
 Accounts that sign in with Google or Apple need a Withings password first (set one in the app).
+Accounts with two-factor authentication need it turned off while this runs.
 Nothing secret is printed.
 """
 
@@ -30,6 +31,9 @@ from pathlib import Path
 from withings_wpp import account
 
 OUT = Path(__file__).resolve().parent.parent / "secrets" / "scale.json"
+TWO_FACTOR_HELP = (
+    "Turn it off at https://account.withings.com/account/2fa, run this again, then turn it back on."
+)
 
 
 def ssl_context() -> ssl.SSLContext:
@@ -60,6 +64,9 @@ def main() -> None:
     password = getpass.getpass("Password (hidden): ")
     try:
         session = account.parse_login(post(account.LOGIN_URL, account.login_params(email, password)))
+    except account.TwoFactorRequired as e:
+        print(f"\n✗ {e}. {TWO_FACTOR_HELP}")
+        sys.exit(1)
     except account.AccountError as e:
         print(f"\n✗ {e}. Google/Apple accounts need a Withings password.")
         sys.exit(1)
@@ -85,6 +92,9 @@ def main() -> None:
         with os.fdopen(fd, "w") as f:
             json.dump({"model": s.model, "deviceid": s.deviceid, "mac": s.mac, "kl": s.kl}, f, indent=2)
         print(f"✓ Saved kl ({len(s.kl)} characters) to secrets/scale.json (mode 600, git-ignored)")
+    except account.TwoFactorRequired as e:
+        print(f"✗ {e}. {TWO_FACTOR_HELP}")
+        sys.exit(1)
     except account.AccountError as e:
         print(f"✗ {e}")
         sys.exit(1)

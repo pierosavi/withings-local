@@ -15,6 +15,8 @@ ASSOCIATION_URL = f"{API}/association"
 ACCOUNT_URL = f"{API}/account"
 COMMON = {"appname": "wiscale", "apppfm": "android", "appliver": "202609240"}
 BODY_SMART_MODEL = 16
+# "Unverified session: require secure session": the account has two-factor authentication on (issue #4).
+STATUS_UNVERIFIED_SESSION = 239
 
 
 class AccountError(Exception):
@@ -27,6 +29,18 @@ class AccountError(Exception):
 
 class InvalidCredentials(AccountError):
     pass
+
+
+class TwoFactorRequired(AccountError):
+    """Withings refuses this session because the account has two-factor authentication on."""
+
+
+def _check_status(resp: dict, message: str, error: type[AccountError] = AccountError) -> None:
+    status = resp.get("status")
+    if status == STATUS_UNVERIFIED_SESSION:
+        raise TwoFactorRequired("two-factor authentication is on for this Withings account", status)
+    if status != 0:
+        raise error(message, status)
 
 
 @dataclass(frozen=True)
@@ -92,9 +106,7 @@ def _find(obj, key):
 
 
 def parse_login(resp: dict) -> str:
-    status = resp.get("status")
-    if status != 0:
-        raise InvalidCredentials("Withings login failed", status)
+    _check_status(resp, "Withings login failed", InvalidCredentials)
     session = next(_find(resp, "sessionid"), None)
     if not session:
         raise AccountError("login returned no session (two-factor authentication?)")
@@ -103,8 +115,7 @@ def parse_login(resp: dict) -> str:
 
 def parse_account_id(resp: dict, email: str) -> int:
     """Find the logged-in account without ever exposing other account details."""
-    if resp.get("status") != 0:
-        raise AccountError("could not identify Withings account", resp.get("status"))
+    _check_status(resp, "could not identify Withings account")
     body = resp.get("body")
     body = body if isinstance(body, dict) else {}
     accounts = body.get("account") or body.get("accounts") or []
@@ -133,8 +144,7 @@ def parse_account_id(resp: dict, email: str) -> int:
 
 
 def parse_scales(resp: dict, model: int | None = BODY_SMART_MODEL) -> list[ScaleSecret]:
-    if resp.get("status") != 0:
-        raise AccountError("could not list devices", resp.get("status"))
+    _check_status(resp, "could not list devices")
     entries = [e for found in _find(resp, "associations") for e in (found if isinstance(found, list) else [found])]
     scales = []
     for e in entries:
@@ -233,8 +243,7 @@ def association_diagnostics(
 
 def parse_users(resp: dict) -> dict[int, str]:
     """Map Withings user IDs to first names (the IDs the scale tags weigh-ins with)."""
-    if resp.get("status") != 0:
-        raise AccountError("could not list users", resp.get("status"))
+    _check_status(resp, "could not list users")
     users = {}
     for found in _find(resp, "users"):
         for u in found if isinstance(found, list) else [found]:
