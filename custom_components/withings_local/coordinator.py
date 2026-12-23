@@ -22,7 +22,7 @@ from .withings_wpp.client import (
 from .withings_wpp.devices import BODY_SMART, PROFILES
 from .withings_wpp.measures import MeasureGroup, merge_by_time
 
-from homeassistant.components import bluetooth
+from homeassistant.components import bluetooth, logbook
 from homeassistant.components.bluetooth import BluetoothScanningMode, BluetoothServiceInfoBleak
 from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
@@ -30,6 +30,7 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -39,7 +40,9 @@ from .const import (
     BODY_SMART_MODEL_ID,
     CONF_KL,
     CONF_MODEL_ID,
+    CONF_USERS,
     DOMAIN,
+    GUEST_USER_ID,
     OPT_KNOWN_USERS,
     POLL_COOLDOWN_SECONDS,
     SESSION_TIMEOUT_SECONDS,
@@ -276,6 +279,14 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
         self._new_user_listeners.append(listener)
         return lambda: self._new_user_listeners.remove(listener)
 
+    def user_display_name(self, user_id: int) -> str:
+        """Account first name when known, or the same label shown on the sensors."""
+        if user_id == GUEST_USER_ID:
+            return "Guest"
+        if name := (self._entry.data.get(CONF_USERS) or {}).get(str(user_id)):
+            return name
+        return f"User {[u for u in self.known_users if u != GUEST_USER_ID].index(user_id) + 1}"
+
     @callback
     def _register_users(self, user_ids) -> None:
         new = [u for u in user_ids if u not in self.known_users]
@@ -402,14 +413,16 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
 
         now = dt_util.utcnow()
         groups = result.groups
-        if self._clock_store is not None and any(group.time < CLOCK_SET_AFTER for group in groups):
+        unlogged: list[MeasureGroup] = []
+        if self._clock_store is not None and groups:
             if self._clock_records is None:
                 self._clock_records = await self._clock_store.async_load() or []
-            _LOGGER.debug(
-                "%s: WBS06 raw store order (scale seconds): %s",
-                self.title, [int(group.time.timestamp()) for group in groups],
-            )
-            groups, records = estimate_dates(groups, self._clock_records, now)
+            if any(group.time < CLOCK_SET_AFTER for group in groups):
+                _LOGGER.debug(
+                    "%s: WBS06 raw store order (scale seconds): %s",
+                    self.title, [int(group.time.timestamp()) for group in groups],
+                )
+            groups, records, unlogged = estimate_dates(groups, self._clock_records, now)
             if records != self._clock_records:
                 await self._clock_store.async_save(records)
                 self._clock_records = records
@@ -424,6 +437,8 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
             last_sync=now,
         )
         self._register_users(sorted(users, key=lambda u: users[u].measured_at))
+        if unlogged:
+            self._log_weigh_ins(unlogged)
         merged = merge_by_time(groups)
         for g in merged:
             _LOGGER.debug("%s: stored weigh-in %s, user %s, %d values", self.title, g.time, g.user_id, len(g.measures))
@@ -431,3 +446,15 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
             "%s: sync done: %d weigh-in(s) stored on the scale, %d user(s)", self.title, len(merged), len(users)
         )
         return data
+
+    @callback
+    def _log_weigh_ins(self, groups: list[MeasureGroup]) -> None:
+        """Write each newly received weigh-in to Home Assistant Activity."""
+        registry = er.async_get(self.hass)
+        scale_entity = registry.async_get_entity_id("sensor", DOMAIN, f"{self.address}-last_sync")
+        for group in merge_by_time(groups):
+            if (weight := group.value("weight")) is None:
+                continue
+            measured_at = dt_util.as_local(group.time).strftime("%Y-%m-%d %H:%M:%S %Z")
+            message = f"{self.user_display_name(group.user_id)} weighed {weight:g} kg at {measured_at}"
+            logbook.async_log_entry(self.hass, self.title, message, domain=DOMAIN, entity_id=scale_entity)

@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 from hashlib import sha256
 import json
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from .withings_wpp.measures import MeasureGroup
 
@@ -19,6 +19,8 @@ class StoreRecord(TypedDict):
 
     fingerprint: str
     measured_at: str
+    # Older clock snapshots have estimates but did not send Logbook entries.
+    logged: NotRequired[bool]
 
 
 def _fingerprint(group: MeasureGroup) -> str:
@@ -36,8 +38,8 @@ def _fingerprint(group: MeasureGroup) -> str:
 
 def estimate_dates(
     groups: list[MeasureGroup], previous: list[StoreRecord], now: datetime
-) -> tuple[list[MeasureGroup], list[StoreRecord]]:
-    """Keep known dates and estimate new ones from the order of the scale store.
+) -> tuple[list[MeasureGroup], list[StoreRecord], list[MeasureGroup]]:
+    """Return dated records, the updated snapshot, and records to log.
 
     Match the ordered snapshots so identical records can occupy separate positions
     across resets, even if a read misses the point where the clock went backwards.
@@ -49,7 +51,7 @@ def estimate_dates(
         None, [record["fingerprint"] for record in previous], fingerprints, autojunk=False
     )
     known = {
-        new + offset: datetime.fromisoformat(previous[old + offset]["measured_at"])
+        new + offset: previous[old + offset]
         for old, new, count in matcher.get_matching_blocks()
         for offset in range(count)
     }
@@ -61,7 +63,7 @@ def estimate_dates(
         if raw >= CLOCK_SET_AFTER:
             measured_at = raw
         elif index in known:
-            measured_at = known[index]
+            measured_at = datetime.fromisoformat(known[index]["measured_at"])
         elif next_raw is not None and raw <= next_raw:
             measured_at = end - (next_raw - raw)
         else:
@@ -70,10 +72,13 @@ def estimate_dates(
         end = measured_at
         next_raw = raw if raw < CLOCK_SET_AFTER else None
 
-    return (
-        [replace(group, time=measured_at) for group, measured_at in zip(groups, times, strict=True)],
-        [
-            StoreRecord(fingerprint=fingerprint, measured_at=measured_at.isoformat())
-            for fingerprint, measured_at in zip(fingerprints, times, strict=True)
-        ],
-    )
+    dated = [replace(group, time=measured_at) for group, measured_at in zip(groups, times, strict=True)]
+    snapshot = [
+        StoreRecord(fingerprint=fingerprint, measured_at=measured_at.isoformat(), logged=True)
+        for fingerprint, measured_at in zip(fingerprints, times, strict=True)
+    ]
+    unlogged = [
+        group for index, group in enumerate(dated)
+        if (record := known.get(index)) is None or not record.get("logged")
+    ]
+    return dated, snapshot, unlogged

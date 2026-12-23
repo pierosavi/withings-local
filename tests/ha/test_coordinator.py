@@ -4,6 +4,7 @@ import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.const import EVENT_LOGBOOK_ENTRY
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.withings_local.const import BODY_MODEL_ID, CONF_KL, CONF_MODEL_ID, DOMAIN
@@ -82,21 +83,37 @@ def test_estimated_dates_keep_spacing_and_preserve_dated_history() -> None:
         MeasureGroup(boot + timedelta(seconds=600), [ALICE], 0, 0, [Measure(1, 70.0)]),
         MeasureGroup(boot + timedelta(seconds=2000), [BOB], 0, 0, [Measure(1, 58.0)]),
     ]
-    anchored, _ = estimate_dates(groups, [], now)
+    anchored, _, _ = estimate_dates(groups, [], now)
     assert [g.time for g in anchored] == [now - timedelta(seconds=1400), now]
     assert groups[0].time == boot + timedelta(seconds=600)  # inputs untouched
 
     # A reset between the records: the clock went backwards. The later period ends now.
     reset = [*groups, MeasureGroup(boot + timedelta(seconds=30), [ALICE], 0, 0, [Measure(1, 69.0)])]
-    anchored, _ = estimate_dates(reset, [], now)
+    anchored, _, _ = estimate_dates(reset, [], now)
     assert anchored[2].time == now
     assert anchored[1].time == now - timedelta(seconds=1)
     assert anchored[0].time == now - timedelta(seconds=1401)
     real = [MeasureGroup(datetime(2026, 1, 1, tzinfo=UTC), [ALICE], 0, 0, [Measure(1, 70.0)])]
-    anchored, _ = estimate_dates([*real, *reset], [], now)
+    anchored, _, _ = estimate_dates([*real, *reset], [], now)
     assert anchored[0].time == real[0].time
     assert anchored[3].time == now
-    assert estimate_dates([], [], now) == ([], [])
+    assert estimate_dates([], [], now) == ([], [], [])
+
+
+def test_existing_clock_snapshot_is_logged_once_with_original_dates() -> None:
+    from custom_components.withings_local.wbs06_clock import estimate_dates
+
+    now = datetime(2026, 12, 18, 6, 36, tzinfo=UTC)
+    raw = datetime(1970, 1, 1, 1, tzinfo=UTC)
+    groups = [MeasureGroup(raw, [ALICE], 0, 0, [Measure(1, 70.0)])]
+    _, original, _ = estimate_dates(groups, [], now)
+    original[0].pop("logged")
+
+    replay = now + timedelta(days=1)
+    _, migrated, unlogged = estimate_dates(groups, original, replay)
+    assert [group.time for group in unlogged] == [now]
+    _, _, unlogged = estimate_dates(groups, migrated, replay)
+    assert unlogged == []
 
 
 async def test_unset_scale_clock_still_tracks_each_users_latest(hass, mock_bluetooth) -> None:
@@ -144,6 +161,44 @@ async def test_unset_scale_clock_still_tracks_each_users_latest(hass, mock_bluet
     await sync(after_reset, [dated, alice, bob, alice_again, alice])
     assert coordinator.data.users[ALICE].measured_at == after_reset
     assert coordinator.data.users[BOB].measured_at == bob_time
+
+
+async def test_wbs06_logs_every_new_weigh_in_across_reads_and_restarts(hass, mock_bluetooth) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, title="Body", data={
+        "address": WBS06_ADDRESS, CONF_KL: TEST_KL, CONF_MODEL_ID: BODY_MODEL_ID,
+    })
+    entry.add_to_hass(hass)
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    logged = []
+    hass.bus.async_listen(EVENT_LOGBOOK_ENTRY, logged.append)
+    dated = datetime(2026, 12, 18, 6, 0, tzinfo=UTC)
+    boot = datetime(1970, 1, 1, tzinfo=UTC)
+    groups = [
+        MeasureGroup(dated, [ALICE], 0, 0, [Measure(1, 70.0)]),
+        MeasureGroup(boot + timedelta(seconds=1000), [ALICE], 0, 0, [Measure(1, 70.0)]),
+        MeasureGroup(boot + timedelta(seconds=1300), [ALICE], 0, 0, [Measure(1, 70.0)]),
+        MeasureGroup(boot + timedelta(seconds=1600), [], 0, 0, [Measure(1, 62.0)]),
+    ]
+    result = SyncResult(False, False, 2, 1181, groups, link_verified=True)
+    now = dated + timedelta(days=1)
+    with patch("custom_components.withings_local.coordinator.dt_util.utcnow", return_value=now):
+        coordinator.data = await coordinator._merge_result(result)  # noqa: SLF001
+        await coordinator._merge_result(result)  # noqa: SLF001
+
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    await coordinator._merge_result(result)  # noqa: SLF001
+    await hass.async_block_till_done()
+    messages = [event.data["message"] for event in logged]
+    assert len(messages) == 4
+    assert len({message for message in messages if message.startswith("User 1 weighed 70 kg")}) == 3
+    assert messages[-1].startswith("Guest weighed 62 kg")
+
+    new_guest = MeasureGroup(boot + timedelta(seconds=2000), [], 0, 0, [Measure(1, 62.0)])
+    new_result = SyncResult(False, False, 2, 1181, [*groups, new_guest], link_verified=True)
+    await coordinator._merge_result(new_result)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert len(logged) == 5
+    assert logged[-1].data["message"].startswith("Guest weighed 62 kg")
 
 
 async def test_other_models_keep_raw_measurement_dates(hass, mock_bluetooth) -> None:

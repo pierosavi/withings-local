@@ -61,6 +61,10 @@ measurement synchronization.
    clock reset, Home Assistant estimates dates for unset-clock records
    using the scale's store order and saves those estimates across
    restarts. The scale-level device exposes battery and last successful sync.
+   Home Assistant Activity logs each weigh-in the first time it reads it,
+   including retained readings recovered together on a later sync. Each entry
+   shows the recorded or estimated weigh-in time, and Activity dates the
+   entry when Home Assistant received it.
 
 The implementation uses Python's standard-library `socket` module
 and Home Assistant's existing `dbus-fast` dependency. FragFsm is a
