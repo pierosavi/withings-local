@@ -51,12 +51,20 @@ measurement synchronization.
 2. The transport receives a **FragFsm RESET** (`01 00`), then carries
    WPP packets in DATA frames (`01 01`, two-byte big-endian length,
    WPP bytes). The transport reassembles partial or combined frames.
-3. The shared WPP client sends its probe, completes the challenge
-   exchange with the `kl` secret, verifies the device, and reads
-   stored measurements without changing the scale's settings.
+3. When the probe reply includes a WPP challenge, the client verifies
+   the scale using the `kl` secret. When the reply omits the challenge,
+   the client checks the existing bond and verifies that the incoming
+   Classic socket is authenticated and encrypted. It reads stored
+   measurements without changing the scale's settings.
 4. The existing coordinator merges measurements by timestamp and
-   publishes the latest weight and weigh-in time per user. The
-   scale-level device exposes battery and last successful sync.
+   publishes the latest weight and weigh-in time per user. After a
+   clock reset, Home Assistant estimates dates for unset-clock records
+   using the scale's store order and saves those estimates across
+   restarts. The scale-level device exposes battery and last successful sync.
+   Home Assistant Activity logs each weigh-in the first time it reads it,
+   including retained readings recovered together on a later sync. Each entry
+   shows the recorded or estimated weigh-in time, and Activity dates the
+   entry when Home Assistant received it.
 
 The implementation uses Python's standard-library `socket` module
 and Home Assistant's existing `dbus-fast` dependency. FragFsm is a
@@ -93,9 +101,11 @@ account-supplied first names take precedence.
   LE keys. Its temporary agent rejects unrelated devices and PIN
   entry. It restores adapter Pairable and PairableTimeout on exit,
   with a BlueZ pairing-timeout fallback.
-- Incoming measurements are accepted only after application-level
-  WPP challenge verification. A connected RFCOMM socket is not
-  sufficient proof of device identity.
+- Incoming measurements require a verified WPP challenge or, when the
+  probe omits the challenge, an authenticated and encrypted Classic
+  connection using the existing bond. This relies on BlueZ's default
+  `JustWorksRepairing = never`, which prevents unauthenticated
+  Just Works re-pairing from replacing the existing bond.
 - Classic measurement sessions intentionally **do not send
   `SYNC_OK`**, pending model-specific proof that acknowledging a sync
   cannot remove stored measurements. This may leave readings queued

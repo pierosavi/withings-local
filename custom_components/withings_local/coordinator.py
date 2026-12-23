@@ -12,11 +12,17 @@ import time
 
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from .withings_wpp.advertisement import FD77, Fd77, WithingsUuid
-from .withings_wpp.client import RfcommWppSession, SyncResult, WppSession, read_measurements
+from .withings_wpp.client import (
+    CONNECT_REASON_WEIGH_IN,
+    RfcommWppSession,
+    SyncResult,
+    WppSession,
+    read_measurements,
+)
 from .withings_wpp.devices import BODY_SMART, PROFILES
 from .withings_wpp.measures import MeasureGroup, merge_by_time
 
-from homeassistant.components import bluetooth
+from homeassistant.components import bluetooth, logbook
 from homeassistant.components.bluetooth import BluetoothScanningMode, BluetoothServiceInfoBleak
 from homeassistant.components.bluetooth.active_update_coordinator import (
     ActiveBluetoothDataUpdateCoordinator,
@@ -24,6 +30,8 @@ from homeassistant.components.bluetooth.active_update_coordinator import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -32,12 +40,16 @@ from .const import (
     BODY_SMART_MODEL_ID,
     CONF_KL,
     CONF_MODEL_ID,
+    CONF_USERS,
     DOMAIN,
+    GUEST_USER_ID,
     OPT_KNOWN_USERS,
     POLL_COOLDOWN_SECONDS,
     SESSION_TIMEOUT_SECONDS,
 )
+from .classic_link import bonded_link_verified
 from .rfcomm import Wbs06RfcommServer
+from .wbs06_clock import CLOCK_SET_AFTER, StoreRecord, estimate_dates
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -151,6 +163,10 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
         self._new_user_listeners: list[Callable[[list[int]], None]] = []
         self._pairing_requested = False
         self._classic_server: Wbs06RfcommServer | None = None
+        self._clock_store = Store[list[StoreRecord]](
+            hass, 1, f"{DOMAIN}.{entry.entry_id}.wbs06_clock", private=True, atomic_writes=True
+        ) if self.model_id == BODY_MODEL_ID else None
+        self._clock_records: list[StoreRecord] | None = None
         super().__init__(
             hass=hass,
             logger=_LOGGER,
@@ -197,14 +213,22 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
                 finally:
                     data.pop(_CLASSIC_SERVER_KEY, None)
 
-    async def _handle_classic_connection(self, sock: socket.socket) -> None:
+    async def _handle_classic_connection(self, sock: socket.socket, device_path: str) -> None:
         """Authenticate before processing a scale-initiated RFCOMM session.
 
-        Initial Classic support deliberately skips SYNC_OK so it cannot
-        change the state of measurements before the transport is validated
-        against this model.
+        The scale proves itself either through the WPP challenge or, when its
+        probe omits the challenge (observed on v1181), through a bonded,
+        authenticated and encrypted Classic link checked on this very socket.
+
+        Classic support deliberately skips SYNC_OK so it cannot change the
+        state of measurements before the transport is validated against this
+        model.
         """
         session = RfcommWppSession(sock, sync_ok=False)
+
+        async def trusted_link() -> bool:
+            return await bonded_link_verified(sock, device_path)
+
         try:
             try:
                 async with asyncio.timeout(SESSION_TIMEOUT_SECONDS):
@@ -212,6 +236,7 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
                         None, self._kl, session,
                         app_version=WBS06_RFCOMM_APP_VERSION,
                         authentication_timeout=WBS06_RFCOMM_AUTH_TIMEOUT,
+                        trusted_link=trusted_link,
                     )
             except TimeoutError:
                 _LOGGER.warning(
@@ -219,12 +244,21 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
                     self.title, session.tx_bytes, session.rx_bytes, session.rx_chunks,
                 )
                 return
-            if not result.authenticated or not result.scale_verified:
-                _LOGGER.warning("%s: rejected unauthenticated RFCOMM measurements", self.title)
+            if not result.trusted:
+                if result.connect_reason is not None and result.connect_reason != CONNECT_REASON_WEIGH_IN:
+                    _LOGGER.debug(
+                        "%s: RFCOMM session was not a weigh-in (reason %s)", self.title, result.connect_reason
+                    )
+                else:
+                    _LOGGER.warning("%s: rejected unauthenticated RFCOMM measurements", self.title)
                 return
+            _LOGGER.debug(
+                "%s: WBS06 firmware %s verified by %s",
+                self.title, result.firmware, "Classic bond (no WPP challenge)" if result.link_verified else "WPP challenge",
+            )
             # ActiveBluetoothDataUpdateCoordinator is not a general
             # DataUpdateCoordinator: publish through its listener interface.
-            self.data = self._merge_result(result)
+            self.data = await self._merge_result(result)
             self._available = True
             self._last_poll = time.monotonic()
             self.last_poll_successful = True
@@ -244,6 +278,14 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
         """Call `listener` with the IDs of users seen for the first time."""
         self._new_user_listeners.append(listener)
         return lambda: self._new_user_listeners.remove(listener)
+
+    def user_display_name(self, user_id: int) -> str:
+        """Account first name when known, or the same label shown on the sensors."""
+        if user_id == GUEST_USER_ID:
+            return "Guest"
+        if name := (self._entry.data.get(CONF_USERS) or {}).get(str(user_id)):
+            return name
+        return f"User {[u for u in self.known_users if u != GUEST_USER_ID].index(user_id) + 1}"
 
     @callback
     def _register_users(self, user_ids) -> None:
@@ -354,33 +396,65 @@ class WithingsScaleCoordinator(ActiveBluetoothDataUpdateCoordinator[ScaleData]):
                 hint,
             )
             raise
-        return self._merge_result(result)
+        return await self._merge_result(result)
 
-    def _merge_result(self, result: SyncResult) -> ScaleData:
+    async def _merge_result(self, result: SyncResult) -> ScaleData:
         """Apply verified WPP readings identically for BLE and incoming Classic."""
-        if not result.authenticated:
+        if result.link_verified:
+            pass  # the transport authenticated the scale (see _handle_classic_connection)
+        elif not result.authenticated:
             _LOGGER.debug("%s: session without authentication (button press?), nothing to read", self.title)
             return self.data
-        if not result.scale_verified:
+        elif not result.scale_verified:
             # A device that fails our challenge doesn't know kl: don't record what it sends
             # (anyone in range can copy the advertisement). A real scale always passes.
             _LOGGER.warning("%s: the device did not prove it knows the key; ignoring its readings", self.title)
             return self.data
 
+        now = dt_util.utcnow()
+        groups = result.groups
+        unlogged: list[MeasureGroup] = []
+        if self._clock_store is not None and groups:
+            if self._clock_records is None:
+                self._clock_records = await self._clock_store.async_load() or []
+            if any(group.time < CLOCK_SET_AFTER for group in groups):
+                _LOGGER.debug(
+                    "%s: WBS06 raw store order (scale seconds): %s",
+                    self.title, [int(group.time.timestamp()) for group in groups],
+                )
+            groups, records, unlogged = estimate_dates(groups, self._clock_records, now)
+            if records != self._clock_records:
+                await self._clock_store.async_save(records)
+                self._clock_records = records
         users = dict(self.data.users)
-        for user_id, weigh_in in latest_per_user(result.groups).items():
+        for user_id, weigh_in in latest_per_user(groups).items():
             if user_id not in users or weigh_in.measured_at >= users[user_id].measured_at:
                 users[user_id] = weigh_in
         data = ScaleData(
             users=users,
             firmware=result.firmware or self.data.firmware,
             battery=result.battery if result.battery is not None else self.data.battery,
-            last_sync=dt_util.utcnow(),
+            last_sync=now,
         )
         self._register_users(sorted(users, key=lambda u: users[u].measured_at))
-        for g in merge_by_time(result.groups):
+        if unlogged:
+            self._log_weigh_ins(unlogged)
+        merged = merge_by_time(groups)
+        for g in merged:
             _LOGGER.debug("%s: stored weigh-in %s, user %s, %d values", self.title, g.time, g.user_id, len(g.measures))
         _LOGGER.info(
-            "%s: sync done: %d weigh-in(s) stored on the scale, %d user(s)", self.title, len(result.groups), len(users)
+            "%s: sync done: %d weigh-in(s) stored on the scale, %d user(s)", self.title, len(merged), len(users)
         )
         return data
+
+    @callback
+    def _log_weigh_ins(self, groups: list[MeasureGroup]) -> None:
+        """Write each newly received weigh-in to Home Assistant Activity."""
+        registry = er.async_get(self.hass)
+        scale_entity = registry.async_get_entity_id("sensor", DOMAIN, f"{self.address}-last_sync")
+        for group in merge_by_time(groups):
+            if (weight := group.value("weight")) is None:
+                continue
+            measured_at = dt_util.as_local(group.time).strftime("%Y-%m-%d %H:%M:%S %Z")
+            message = f"{self.user_display_name(group.user_id)} weighed {weight:g} kg at {measured_at}"
+            logbook.async_log_entry(self.hass, self.title, message, domain=DOMAIN, entity_id=scale_entity)

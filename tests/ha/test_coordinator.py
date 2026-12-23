@@ -1,12 +1,13 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import socket
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.const import EVENT_LOGBOOK_ENTRY
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.withings_local.const import CONF_KL, DOMAIN
+from custom_components.withings_local.const import BODY_MODEL_ID, CONF_KL, CONF_MODEL_ID, DOMAIN
 from custom_components.withings_local.coordinator import WithingsScaleCoordinator, has_new_data, latest_per_user
 from custom_components.withings_local.withings_wpp.client import RfcommWppSession, SyncResult
 from custom_components.withings_local.withings_wpp.measures import Measure, MeasureGroup
@@ -14,6 +15,7 @@ from custom_components.withings_local.withings_wpp.measures import Measure, Meas
 from .conftest import ADDRESS, SETUP_UUID, TEST_KL, WBS06_ADDRESS, WBS06_SETUP_UUID, WBS06_UUID, service_info
 
 ALICE, BOB = 1001, 1002  # synthetic user IDs
+WBS06_PATH = "/org/bluez/hci0/dev_" + WBS06_ADDRESS.replace(":", "_")
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +72,144 @@ def test_latest_per_user_merges_and_separates_users() -> None:
     assert latest[BOB].values == {"weight": 90.0}
     assert latest[0].values == {"weight": 55.0}
     assert latest_per_user([]) == {}
+
+
+def test_estimated_dates_keep_spacing_and_preserve_dated_history() -> None:
+    from custom_components.withings_local.wbs06_clock import estimate_dates
+
+    now = datetime(2026, 12, 18, 6, 36, tzinfo=UTC)
+    boot = datetime(1970, 1, 1, tzinfo=UTC)
+    groups = [
+        MeasureGroup(boot + timedelta(seconds=600), [ALICE], 0, 0, [Measure(1, 70.0)]),
+        MeasureGroup(boot + timedelta(seconds=2000), [BOB], 0, 0, [Measure(1, 58.0)]),
+    ]
+    anchored, _, _ = estimate_dates(groups, [], now)
+    assert [g.time for g in anchored] == [now - timedelta(seconds=1400), now]
+    assert groups[0].time == boot + timedelta(seconds=600)  # inputs untouched
+
+    # A reset between the records: the clock went backwards. The later period ends now.
+    reset = [*groups, MeasureGroup(boot + timedelta(seconds=30), [ALICE], 0, 0, [Measure(1, 69.0)])]
+    anchored, _, _ = estimate_dates(reset, [], now)
+    assert anchored[2].time == now
+    assert anchored[1].time == now - timedelta(seconds=1)
+    assert anchored[0].time == now - timedelta(seconds=1401)
+    real = [MeasureGroup(datetime(2026, 1, 1, tzinfo=UTC), [ALICE], 0, 0, [Measure(1, 70.0)])]
+    anchored, _, _ = estimate_dates([*real, *reset], [], now)
+    assert anchored[0].time == real[0].time
+    assert anchored[3].time == now
+    assert estimate_dates([], [], now) == ([], [], [])
+
+
+def test_existing_clock_snapshot_is_logged_once_with_original_dates() -> None:
+    from custom_components.withings_local.wbs06_clock import estimate_dates
+
+    now = datetime(2026, 12, 18, 6, 36, tzinfo=UTC)
+    raw = datetime(1970, 1, 1, 1, tzinfo=UTC)
+    groups = [MeasureGroup(raw, [ALICE], 0, 0, [Measure(1, 70.0)])]
+    _, original, _ = estimate_dates(groups, [], now)
+    original[0].pop("logged")
+
+    replay = now + timedelta(days=1)
+    _, migrated, unlogged = estimate_dates(groups, original, replay)
+    assert [group.time for group in unlogged] == [now]
+    _, _, unlogged = estimate_dates(groups, migrated, replay)
+    assert unlogged == []
+
+
+async def test_unset_scale_clock_still_tracks_each_users_latest(hass, mock_bluetooth) -> None:
+    """After a battery change the scale's clock restarts at zero; new weigh-ins must still count."""
+    entry = MockConfigEntry(domain=DOMAIN, title="Scale", data={
+        "address": WBS06_ADDRESS, CONF_KL: TEST_KL, CONF_MODEL_ID: BODY_MODEL_ID,
+    })
+    entry.add_to_hass(hass)
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    boot = datetime(1970, 1, 1, tzinfo=UTC)
+    first_sync = datetime(2026, 12, 18, 6, 0, tzinfo=UTC)
+
+    async def sync(at, groups):
+        result = SyncResult(False, False, 2, 1181, groups, link_verified=True)
+        with patch("custom_components.withings_local.coordinator.dt_util.utcnow", return_value=at):
+            coordinator.data = await coordinator._merge_result(result)  # noqa: SLF001
+
+    dated = MeasureGroup(first_sync - timedelta(days=1), [ALICE], 0, 0, [Measure(1, 71.0)])
+    alice = MeasureGroup(boot + timedelta(seconds=1000), [ALICE], 0, 0, [Measure(1, 70.0)])
+    await sync(first_sync, [dated, alice])
+    assert coordinator.data.users[ALICE].measured_at == first_sync
+
+    bob = MeasureGroup(boot + timedelta(seconds=1302), [BOB], 0, 0, [Measure(1, 58.0)])
+    bob_time = first_sync + timedelta(minutes=5)
+    await sync(bob_time, [dated, alice, bob])
+    assert coordinator.data.users[ALICE].measured_at == first_sync
+    assert coordinator.data.users[BOB].measured_at == bob_time
+
+    # A restart recreates the coordinator and loads the original dates from HA storage.
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    next_day = first_sync + timedelta(days=1)
+    await sync(next_day, [dated, alice, bob])
+    assert coordinator.data.users[ALICE].measured_at == first_sync
+    assert coordinator.data.users[BOB].measured_at == bob_time
+
+    # The first read after a reset may occur after the raw clock has caught up.
+    # A new record with the same weight still gets a new date.
+    alice_again = MeasureGroup(boot + timedelta(seconds=1600), [ALICE], 0, 0, [Measure(1, 70.0)])
+    await sync(next_day, [dated, alice, bob, alice_again])
+    assert coordinator.data.users[ALICE].measured_at == next_day
+    assert coordinator.data.users[BOB].measured_at == bob_time
+
+    # The reset can also produce a record identical to one retained in the store.
+    after_reset = next_day + timedelta(days=1)
+    await sync(after_reset, [dated, alice, bob, alice_again, alice])
+    assert coordinator.data.users[ALICE].measured_at == after_reset
+    assert coordinator.data.users[BOB].measured_at == bob_time
+
+
+async def test_wbs06_logs_every_new_weigh_in_across_reads_and_restarts(hass, mock_bluetooth) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, title="Body", data={
+        "address": WBS06_ADDRESS, CONF_KL: TEST_KL, CONF_MODEL_ID: BODY_MODEL_ID,
+    })
+    entry.add_to_hass(hass)
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    logged = []
+    hass.bus.async_listen(EVENT_LOGBOOK_ENTRY, logged.append)
+    dated = datetime(2026, 12, 18, 6, 0, tzinfo=UTC)
+    boot = datetime(1970, 1, 1, tzinfo=UTC)
+    groups = [
+        MeasureGroup(dated, [ALICE], 0, 0, [Measure(1, 70.0)]),
+        MeasureGroup(boot + timedelta(seconds=1000), [ALICE], 0, 0, [Measure(1, 70.0)]),
+        MeasureGroup(boot + timedelta(seconds=1300), [ALICE], 0, 0, [Measure(1, 70.0)]),
+        MeasureGroup(boot + timedelta(seconds=1600), [], 0, 0, [Measure(1, 62.0)]),
+    ]
+    result = SyncResult(False, False, 2, 1181, groups, link_verified=True)
+    now = dated + timedelta(days=1)
+    with patch("custom_components.withings_local.coordinator.dt_util.utcnow", return_value=now):
+        coordinator.data = await coordinator._merge_result(result)  # noqa: SLF001
+        await coordinator._merge_result(result)  # noqa: SLF001
+
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    await coordinator._merge_result(result)  # noqa: SLF001
+    await hass.async_block_till_done()
+    messages = [event.data["message"] for event in logged]
+    assert len(messages) == 4
+    assert len({message for message in messages if message.startswith("User 1 weighed 70 kg")}) == 3
+    assert messages[-1].startswith("Guest weighed 62 kg")
+
+    new_guest = MeasureGroup(boot + timedelta(seconds=2000), [], 0, 0, [Measure(1, 62.0)])
+    new_result = SyncResult(False, False, 2, 1181, [*groups, new_guest], link_verified=True)
+    await coordinator._merge_result(new_result)  # noqa: SLF001
+    await hass.async_block_till_done()
+    assert len(logged) == 5
+    assert logged[-1].data["message"].startswith("Guest weighed 62 kg")
+
+
+async def test_other_models_keep_raw_measurement_dates(hass, mock_bluetooth) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, title="Body Smart", data={"address": ADDRESS, CONF_KL: TEST_KL})
+    entry.add_to_hass(hass)
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    raw = datetime(1970, 1, 1, 1, tzinfo=UTC)
+    group = MeasureGroup(raw, [ALICE], 0, 0, [Measure(1, 70.0)])
+    result = SyncResult(True, True, 2, 1, [group])
+    data = await coordinator._merge_result(result)  # noqa: SLF001
+    assert data.users[ALICE].measured_at == raw
 
 
 async def test_retries_during_window_after_failure(hass, mock_bluetooth) -> None:
@@ -247,26 +387,95 @@ async def test_wbs06_classic_measurements_require_verified_challenge(hass, mock_
     try:
         read = AsyncMock(return_value=SyncResult(True, False, None, 1, [group]))
         with patch("custom_components.withings_local.coordinator.read_measurements", read):
-            await coordinator._handle_classic_connection(local)  # noqa: SLF001
+            await coordinator._handle_classic_connection(local, WBS06_PATH)  # noqa: SLF001
         assert coordinator.data.users == {}
         assert coordinator.data.last_sync is None
         assert read.call_args.args[:2] == (None, TEST_KL)
         assert read.call_args.args[2].sync_ok is False
-        assert read.call_args.kwargs == {"app_version": 8050004, "authentication_timeout": 15.0}
+        assert {k: v for k, v in read.call_args.kwargs.items() if k != "trusted_link"} == {
+            "app_version": 8050004, "authentication_timeout": 15.0,
+        }
+        assert callable(read.call_args.kwargs["trusted_link"])
 
         local2, remote2 = socket.socketpair()
         local2.setblocking(False)
         try:
             read = AsyncMock(return_value=SyncResult(True, True, 2, 1234, [group], battery=77))
             with patch("custom_components.withings_local.coordinator.read_measurements", read):
-                await coordinator._handle_classic_connection(local2)  # noqa: SLF001
+                await coordinator._handle_classic_connection(local2, WBS06_PATH)  # noqa: SLF001
             assert coordinator.data.users[ALICE].values["weight"] == 70.0
             assert coordinator.data.battery == 77
             assert coordinator.data.last_sync is not None
             assert read.call_args.args[2].sync_ok is False
-            assert read.call_args.kwargs == {"app_version": 8050004, "authentication_timeout": 15.0}
+            assert {k: v for k, v in read.call_args.kwargs.items() if k != "trusted_link"} == {
+                "app_version": 8050004, "authentication_timeout": 15.0,
+            }
+            assert callable(read.call_args.kwargs["trusted_link"])
         finally:
             remote2.close()
+    finally:
+        remote.close()
+
+
+@pytest.mark.enable_socket
+async def test_wbs06_bonded_link_publishes_each_users_weight(hass, mock_bluetooth) -> None:
+    """Stock v1181 skips the WPP challenge; a verified Classic bond lets both users' weights in."""
+    from custom_components.withings_local.const import BODY_MODEL_ID, CONF_MODEL_ID
+
+    entry = MockConfigEntry(domain=DOMAIN, title="Body", data={
+        "address": WBS06_ADDRESS, CONF_KL: TEST_KL, CONF_MODEL_ID: BODY_MODEL_ID,
+    })
+    entry.add_to_hass(hass)
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    groups = [
+        MeasureGroup(datetime(2026, 1, 2, 7, tzinfo=UTC), [ALICE], 0, 0, [Measure(1, 70.1)]),
+        MeasureGroup(datetime(2026, 1, 2, 8, tzinfo=UTC), [BOB], 0, 0, [Measure(1, 58.4)]),
+    ]
+    link_checks: list[tuple] = []
+
+    async def verify(sock, path):
+        link_checks.append((sock, path))
+        return True
+
+    async def read(_ble, _kl, _session, *, trusted_link, **_options):
+        assert await trusted_link()
+        return SyncResult(False, False, 2, 1181, groups, battery=64, link_verified=True)
+
+    local, remote = socket.socketpair()
+    local.setblocking(False)
+    try:
+        with (
+            patch("custom_components.withings_local.coordinator.bonded_link_verified", verify),
+            patch("custom_components.withings_local.coordinator.read_measurements", read),
+        ):
+            await coordinator._handle_classic_connection(local, WBS06_PATH)  # noqa: SLF001
+        assert link_checks == [(local, WBS06_PATH)]
+        assert coordinator.data.users[ALICE].values["weight"] == 70.1
+        assert coordinator.data.users[BOB].values["weight"] == 58.4
+        assert coordinator.data.battery == 64
+        assert coordinator.known_users == [ALICE, BOB]
+    finally:
+        remote.close()
+
+
+@pytest.mark.enable_socket
+async def test_wbs06_unverified_challenge_free_session_publishes_nothing(hass, mock_bluetooth) -> None:
+    from custom_components.withings_local.const import BODY_MODEL_ID, CONF_MODEL_ID
+
+    entry = MockConfigEntry(domain=DOMAIN, title="Body", data={
+        "address": WBS06_ADDRESS, CONF_KL: TEST_KL, CONF_MODEL_ID: BODY_MODEL_ID,
+    })
+    entry.add_to_hass(hass)
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    group = MeasureGroup(datetime(2026, 1, 2, tzinfo=UTC), [ALICE], 0, 0, [Measure(1, 70.0)])
+    local, remote = socket.socketpair()
+    local.setblocking(False)
+    try:
+        read = AsyncMock(return_value=SyncResult(False, False, None, 1181, [group]))
+        with patch("custom_components.withings_local.coordinator.read_measurements", read):
+            await coordinator._handle_classic_connection(local, WBS06_PATH)  # noqa: SLF001
+        assert coordinator.data.users == {}
+        assert coordinator.data.last_sync is None
     finally:
         remote.close()
 
@@ -291,7 +500,7 @@ async def test_wbs06_classic_probe_timeout_is_logged_without_measurement(hass, m
             raise TimeoutError
 
         with patch("custom_components.withings_local.coordinator.read_measurements", timeout_read):
-            await coordinator._handle_classic_connection(local)  # noqa: SLF001
+            await coordinator._handle_classic_connection(local, WBS06_PATH)  # noqa: SLF001
         assert coordinator.data.users == {}
         assert coordinator.data.last_sync is None
         assert "sent 25 bytes, received 0 bytes in 0 chunks" in caplog.text

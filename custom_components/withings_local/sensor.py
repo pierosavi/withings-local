@@ -18,7 +18,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import BODY_MODEL_ID, CONF_USERS, DOMAIN, GUEST_USER_ID, SUPPORTED_MODELS
+from .const import BODY_MODEL_ID, DOMAIN, GUEST_USER_ID, SUPPORTED_MODELS
 from .coordinator import ScaleData, WeighIn, WithingsLocalConfigEntry, WithingsScaleCoordinator
 
 
@@ -127,15 +127,6 @@ GUEST_SENSOR_KEYS = {"weight", "measured_at"}
 BODY_SENSOR_KEYS = GUEST_SENSOR_KEYS
 
 
-def user_display_name(entry: WithingsLocalConfigEntry, user_id: int, known_users: list[int]) -> str:
-    """Account first name when known, else "User N" numbered among real users (guest excluded)."""
-    if user_id == GUEST_USER_ID:
-        return "Guest"
-    if name := (entry.data.get(CONF_USERS) or {}).get(str(user_id)):
-        return name
-    return f"User {[u for u in known_users if u != GUEST_USER_ID].index(user_id) + 1}"
-
-
 async def async_setup_entry(
     hass: HomeAssistant, entry: WithingsLocalConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
@@ -145,7 +136,7 @@ async def async_setup_entry(
     @callback
     def add_users(user_ids: list[int]) -> None:
         async_add_entities(
-            UserSensor(coordinator, d, user_id, user_display_name(entry, user_id, coordinator.known_users))
+            UserSensor(coordinator, d, user_id, coordinator.user_display_name(user_id))
             for user_id in user_ids
             for d in USER_SENSORS
             if user_id != GUEST_USER_ID or d.key in GUEST_SENSOR_KEYS
