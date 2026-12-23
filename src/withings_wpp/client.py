@@ -112,12 +112,12 @@ class WppConversation:
         for msg in self._reasm.feed(bytes(data)):
             _LOGGER.debug("<- %s", describe(msg))
             if msg.from_device and msg.base_command != Cmd.ERROR:
-                asyncio.get_running_loop().create_task(self._answer_device_request(msg))
+                asyncio.get_running_loop().create_task(self._answer_device_request(msg, sync_ok=self.sync_ok))
             else:
                 self._inbox.put_nowait(msg)
 
-    async def _answer_device_request(self, msg: Message) -> None:
-        if msg.base_command == Cmd.SYNC_OK and self.sync_ok:
+    async def _answer_device_request(self, msg: Message, *, sync_ok: bool) -> None:
+        if msg.base_command == Cmd.SYNC_OK and sync_ok:
             # The scale expects its sync acknowledgement echoed back.
             await self.send(Message(Cmd.SYNC_OK | DEVICE_REQUEST))
             return
@@ -377,6 +377,10 @@ async def read_measurements(
         if ble is None:
             raise ValueError("a BLE client or a connected WPP session is required")
         session = WppSession(ble)
+    # Device requests can arrive during startup or alongside the PROBE reply.
+    # Keep acknowledgements disabled until the WPP challenge has verified the scale.
+    sync_ok = session.sync_ok
+    session.sync_ok = False
     await session.start()
     scale = ScaleClient(session)
     auth_result = await scale.authenticate(
@@ -386,12 +390,13 @@ async def read_measurements(
     if not auth_result.authenticated:
         if trusted_link is None:
             return SyncResult(False, False, None, firmware, [])
-        return await _read_over_trusted_link(scale, session, firmware, trusted_link)
+        return await _read_over_trusted_link(scale, firmware, trusted_link)
     if not auth_result.scale_verified:
         # A device that can't prove it knows kl gets no further commands: nothing is read from it
         # and no SYNC_OK is sent to it.
         await _say_goodbye(scale)
         return SyncResult(True, False, None, firmware, [])
+    session.sync_ok = sync_ok
     try:
         battery = await scale.battery()
     except (WppCommandError, TimeoutError, ValueError):
@@ -427,7 +432,7 @@ async def _stored_groups(scale: ScaleClient) -> list[MeasureGroup]:
 
 
 async def _read_over_trusted_link(
-    scale: ScaleClient, session: WppConversation, firmware: int | None,
+    scale: ScaleClient, firmware: int | None,
     trusted_link: Callable[[], Awaitable[bool]],
 ) -> SyncResult:
     """Challenge-free session: read only if the link is trusted and this is a weigh-in.

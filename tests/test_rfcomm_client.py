@@ -9,7 +9,7 @@ import pytest
 from withings_wpp import auth
 from withings_wpp import client as wpp_client
 from withings_wpp.client import RfcommWppSession, ScaleClient, ScaleDisconnected, read_measurements
-from withings_wpp.codec import Message, Tlv, decode_message, pack_str
+from withings_wpp.codec import DEVICE_REQUEST, Message, Tlv, decode_message, pack_str
 from withings_wpp.fragfsm import FragFsmReassembler, frame
 from withings_wpp.messages import Cmd, Obj
 
@@ -200,11 +200,14 @@ PLAIN_PROBE = Message(Cmd.PROBE, (
 ))
 
 
-async def _challenge_free_scale(peer: socket.socket, commands: list[int], *, reason: int = 2) -> None:
+async def _challenge_free_scale(
+    peer: socket.socket, commands: list[int], *, reason: int, request_sync_ok: bool
+) -> None:
     """A stock-v1181 WBS06 as captured: no challenge, then plain reads. Two users stored."""
     reassembler = FragFsmReassembler()
     loop = asyncio.get_running_loop()
     await loop.sock_sendall(peer, b"\x01\x00")
+    device_ack = frame(Message(Cmd.SYNC_OK | DEVICE_REQUEST).encode())
     while chunk := await loop.sock_recv(peer, 4096):
         for raw in reassembler.feed(chunk):
             req = decode_message(raw)
@@ -230,14 +233,19 @@ async def _challenge_free_scale(peer: socket.socket, commands: list[int], *, rea
                         Tlv(Obj.STORED_MEASURE_DATA, _weight(5845)),
                         Tlv(Obj.NULL, b""),
                     ))
+            elif req.command == Cmd.ERROR | DEVICE_REQUEST:
+                continue
             elif req.command == Cmd.DISCONNECT:
                 return
             else:
                 pytest.fail(f"unexpected WPP operation {req.command}")
-            await loop.sock_sendall(peer, frame(reply.encode()))
+            wire = frame(reply.encode())
+            if request_sync_ok and req.command in (Cmd.PROBE, Cmd.CONNECT_REASON):
+                wire += device_ack
+            await loop.sock_sendall(peer, wire)
 
 
-async def _run_challenge_free(trusted: bool | None, *, reason: int = 2):
+async def _run_challenge_free(trusted: bool | None, *, reason: int = 2, request_sync_ok: bool = False):
     local, peer = socket.socketpair()
     local.setblocking(False)
     peer.setblocking(False)
@@ -248,7 +256,9 @@ async def _run_challenge_free(trusted: bool | None, *, reason: int = 2):
         checks.append(True)
         return bool(trusted)
 
-    task = asyncio.create_task(_challenge_free_scale(peer, commands, reason=reason))
+    task = asyncio.create_task(_challenge_free_scale(
+        peer, commands, reason=reason, request_sync_ok=request_sync_ok
+    ))
     session = RfcommWppSession(local, sync_ok=True)  # the trusted path must not send it anyway
     try:
         result = await asyncio.wait_for(read_measurements(
@@ -267,7 +277,7 @@ async def _run_challenge_free(trusted: bool | None, *, reason: int = 2):
 
 
 async def test_challenge_free_session_reads_both_users_over_trusted_link() -> None:
-    result, commands, checks = await _run_challenge_free(True)
+    result, commands, checks = await _run_challenge_free(True, request_sync_ok=True)
     assert checks == [True]
     assert result.link_verified and result.trusted
     assert not result.authenticated and not result.scale_verified
@@ -275,7 +285,8 @@ async def test_challenge_free_session_reads_both_users_over_trusted_link() -> No
     assert result.firmware == 1181
     assert result.battery == 64
     assert {g.user_id: g.value("weight") for g in result.groups} == {1001: 70.12, 1002: 58.45}
-    assert Cmd.SYNC_OK not in commands
+    assert all(command & ~DEVICE_REQUEST != Cmd.SYNC_OK for command in commands)
+    assert commands.count(Cmd.ERROR | DEVICE_REQUEST) == 2
     assert commands[-1] == Cmd.DISCONNECT
     # Nothing is read before the link is trusted and the session is known to be a weigh-in.
     assert commands.index(Cmd.CONNECT_REASON) < commands.index(Cmd.STORED_MEASURE)

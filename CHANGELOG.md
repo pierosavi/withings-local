@@ -6,8 +6,8 @@ Notable changes to the Withings Local integration. Versions follow [semantic ver
 
 ### Fixed
 - Setup and `tools/fetch_kl.py` now say when two-factor authentication on the Withings account blocks fetching the key, and what to do about it. Before, setup said that no matching scale was found ([#4](https://github.com/pierosavi/withings-local/issues/4), thanks @Ehill05 and @NanoSector).
-- **Body (WBS06) readings on stock firmware that skips authentication.** Some WBS06 firmware (seen on v1181) never sends the Withings challenge over Bluetooth Classic, so every weigh-in was rejected. When that happens, the integration now accepts the scale if the connection is a weigh-in and comes over the bonded, authenticated and encrypted Classic link created when you paired it. The link is checked on the connection itself, and a scale that does send the challenge must still pass it. Read-only as before: no sync acknowledgement, no deletes.
-- Scales whose clock was never set (a WBS06 with Wi-Fi off after a battery change) reported weigh-ins in 1970, and new weigh-ins could be ignored after the clock restarted. Times are now estimated from the sync time.
+- **Body (WBS06) readings on stock firmware that skips authentication.** Some WBS06 sessions (observed on v1181) omit the Withings challenge over Bluetooth Classic, so those weigh-ins were rejected. When that happens, the integration now accepts the scale if the connection is a weigh-in and comes over the bonded, authenticated and encrypted Classic link created when you paired it. The link is checked on the connection itself, and a scale that does send the challenge must still pass it. Read-only as before: no sync acknowledgement, no deletes.
+- **Body (WBS06) weigh-in dates after a clock reset.** Home Assistant estimates dates for unset-clock records even when the scale still holds correctly dated readings. Each estimate is kept across repeated reads and Home Assistant restarts.
 
 ## [0.5.1] - 2026-12-02
 

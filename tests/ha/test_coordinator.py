@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.withings_local.const import CONF_KL, DOMAIN
+from custom_components.withings_local.const import BODY_MODEL_ID, CONF_KL, CONF_MODEL_ID, DOMAIN
 from custom_components.withings_local.coordinator import WithingsScaleCoordinator, has_new_data, latest_per_user
 from custom_components.withings_local.withings_wpp.client import RfcommWppSession, SyncResult
 from custom_components.withings_local.withings_wpp.measures import Measure, MeasureGroup
@@ -73,8 +73,8 @@ def test_latest_per_user_merges_and_separates_users() -> None:
     assert latest_per_user([]) == {}
 
 
-def test_anchor_unset_clock_keeps_spacing_and_ignores_set_clocks() -> None:
-    from custom_components.withings_local.coordinator import anchor_unset_clock
+def test_estimated_dates_keep_spacing_and_preserve_dated_history() -> None:
+    from custom_components.withings_local.wbs06_clock import estimate_dates
 
     now = datetime(2026, 12, 18, 6, 36, tzinfo=UTC)
     boot = datetime(1970, 1, 1, tzinfo=UTC)
@@ -82,55 +82,79 @@ def test_anchor_unset_clock_keeps_spacing_and_ignores_set_clocks() -> None:
         MeasureGroup(boot + timedelta(seconds=600), [ALICE], 0, 0, [Measure(1, 70.0)]),
         MeasureGroup(boot + timedelta(seconds=2000), [BOB], 0, 0, [Measure(1, 58.0)]),
     ]
-    anchored, current_since = anchor_unset_clock(groups, now)
+    anchored, _ = estimate_dates(groups, [], now)
     assert [g.time for g in anchored] == [now - timedelta(seconds=1400), now]
-    assert current_since == now - timedelta(seconds=1400)
     assert groups[0].time == boot + timedelta(seconds=600)  # inputs untouched
 
     # A reset between the records: the clock went backwards. The later period ends now.
     reset = [*groups, MeasureGroup(boot + timedelta(seconds=30), [ALICE], 0, 0, [Measure(1, 69.0)])]
-    anchored, current_since = anchor_unset_clock(reset, now)
-    assert anchored[2].time == now == current_since
+    anchored, _ = estimate_dates(reset, [], now)
+    assert anchored[2].time == now
     assert anchored[1].time == now - timedelta(seconds=1)
     assert anchored[0].time == now - timedelta(seconds=1401)
     real = [MeasureGroup(datetime(2026, 1, 1, tzinfo=UTC), [ALICE], 0, 0, [Measure(1, 70.0)])]
-    assert anchor_unset_clock(real, now) is None
-    assert anchor_unset_clock([], now) is None
+    anchored, _ = estimate_dates([*real, *reset], [], now)
+    assert anchored[0].time == real[0].time
+    assert anchored[3].time == now
+    assert estimate_dates([], [], now) == ([], [])
 
 
 async def test_unset_scale_clock_still_tracks_each_users_latest(hass, mock_bluetooth) -> None:
     """After a battery change the scale's clock restarts at zero; new weigh-ins must still count."""
-    entry = MockConfigEntry(domain=DOMAIN, title="Scale", data={"address": ADDRESS, CONF_KL: TEST_KL})
+    entry = MockConfigEntry(domain=DOMAIN, title="Scale", data={
+        "address": WBS06_ADDRESS, CONF_KL: TEST_KL, CONF_MODEL_ID: BODY_MODEL_ID,
+    })
     entry.add_to_hass(hass)
     coordinator = WithingsScaleCoordinator(hass, entry)
     boot = datetime(1970, 1, 1, tzinfo=UTC)
     first_sync = datetime(2026, 12, 18, 6, 0, tzinfo=UTC)
 
-    def sync(at, groups):
+    async def sync(at, groups):
         result = SyncResult(False, False, 2, 1181, groups, link_verified=True)
         with patch("custom_components.withings_local.coordinator.dt_util.utcnow", return_value=at):
-            coordinator.data = coordinator._merge_result(result)  # noqa: SLF001
+            coordinator.data = await coordinator._merge_result(result)  # noqa: SLF001
 
+    dated = MeasureGroup(first_sync - timedelta(days=1), [ALICE], 0, 0, [Measure(1, 71.0)])
     alice = MeasureGroup(boot + timedelta(seconds=1000), [ALICE], 0, 0, [Measure(1, 70.0)])
-    sync(first_sync, [alice])
+    await sync(first_sync, [dated, alice])
     assert coordinator.data.users[ALICE].measured_at == first_sync
 
-    # Bob weighs in 5 minutes later. Alice's record is re-sent; her time must not drift.
     bob = MeasureGroup(boot + timedelta(seconds=1302), [BOB], 0, 0, [Measure(1, 58.0)])
-    sync(first_sync + timedelta(minutes=5), [alice, bob])
+    bob_time = first_sync + timedelta(minutes=5)
+    await sync(bob_time, [dated, alice, bob])
     assert coordinator.data.users[ALICE].measured_at == first_sync
-    assert coordinator.data.users[BOB].measured_at == first_sync + timedelta(minutes=5)
+    assert coordinator.data.users[BOB].measured_at == bob_time
 
-    # The scale is power-cycled: its clock restarts, so Alice's new weigh-in has a smaller time
-    # than anything seen before. It must still replace her old one.
-    alice_again = MeasureGroup(boot + timedelta(seconds=40), [ALICE], 0, 0, [Measure(1, 69.5)])
+    # A restart recreates the coordinator and loads the original dates from HA storage.
+    coordinator = WithingsScaleCoordinator(hass, entry)
     next_day = first_sync + timedelta(days=1)
-    sync(next_day, [alice, bob, alice_again])
-    assert coordinator.data.users[ALICE].values["weight"] == 69.5
+    await sync(next_day, [dated, alice, bob])
+    assert coordinator.data.users[ALICE].measured_at == first_sync
+    assert coordinator.data.users[BOB].measured_at == bob_time
+
+    # The first read after a reset may occur after the raw clock has caught up.
+    # A new record with the same weight still gets a new date.
+    alice_again = MeasureGroup(boot + timedelta(seconds=1600), [ALICE], 0, 0, [Measure(1, 70.0)])
+    await sync(next_day, [dated, alice, bob, alice_again])
     assert coordinator.data.users[ALICE].measured_at == next_day
-    assert coordinator.data.users[BOB].values["weight"] == 58.0
-    # Bob's record predates the reset; it keeps the time estimated when it was new.
-    assert coordinator.data.users[BOB].measured_at == first_sync + timedelta(minutes=5)
+    assert coordinator.data.users[BOB].measured_at == bob_time
+
+    # The reset can also produce a record identical to one retained in the store.
+    after_reset = next_day + timedelta(days=1)
+    await sync(after_reset, [dated, alice, bob, alice_again, alice])
+    assert coordinator.data.users[ALICE].measured_at == after_reset
+    assert coordinator.data.users[BOB].measured_at == bob_time
+
+
+async def test_other_models_keep_raw_measurement_dates(hass, mock_bluetooth) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, title="Body Smart", data={"address": ADDRESS, CONF_KL: TEST_KL})
+    entry.add_to_hass(hass)
+    coordinator = WithingsScaleCoordinator(hass, entry)
+    raw = datetime(1970, 1, 1, 1, tzinfo=UTC)
+    group = MeasureGroup(raw, [ALICE], 0, 0, [Measure(1, 70.0)])
+    result = SyncResult(True, True, 2, 1, [group])
+    data = await coordinator._merge_result(result)  # noqa: SLF001
+    assert data.users[ALICE].measured_at == raw
 
 
 async def test_retries_during_window_after_failure(hass, mock_bluetooth) -> None:
